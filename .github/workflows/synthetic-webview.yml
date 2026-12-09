@@ -47,7 +47,15 @@ jobs:
               targetSdk 36
               versionCode 1
               versionName '1'
+              testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
             }
+          }
+          EOF
+          cat >> build.gradle <<'EOF'
+          dependencies {
+            androidTestImplementation 'androidx.test:runner:1.6.2'
+            androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+            androidTestImplementation 'androidx.test:core:1.6.1'
           }
           EOF
           cat > src/main/AndroidManifest.xml <<'EOF'
@@ -62,13 +70,19 @@ jobs:
           import android.app.Activity;
           import android.os.Bundle;
           import android.util.Log;
+          import android.webkit.JavascriptInterface;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           public final class Smoke extends Activity {
             private boolean pageReady, passed;
+            final java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(1);
+            public static final class ControlBridge {
+              @JavascriptInterface public String value() { return "synthetic-ok"; }
+            }
             private void reportIfReady() {
               if (pageReady && hasWindowFocus() && !passed) {
                 passed = true;
+                ready.countDown();
                 Log.i("SyntheticWebView", "CONTROL_PASS");
               }
             }
@@ -81,9 +95,10 @@ jobs:
               WebView view = new WebView(this);
               setContentView(view);
               view.getSettings().setJavaScriptEnabled(true);
+              view.addJavascriptInterface(new ControlBridge(), "ControlBridge");
               view.setWebViewClient(new WebViewClient() {
                 @Override public void onPageFinished(WebView web, String url) {
-                  web.evaluateJavascript("document.getElementById('control').textContent === 'ok'", result -> {
+                  web.evaluateJavascript("document.getElementById('control').textContent === 'ok' && ControlBridge.value() === 'synthetic-ok'", result -> {
                     pageReady = "true".equals(result);
                     reportIfReady();
                   });
@@ -93,7 +108,54 @@ jobs:
             }
           }
           EOF
-          gradle --no-daemon assembleDebug
+          mkdir -p src/androidTest/java/control/webview
+          cat > src/androidTest/java/control/webview/SmokeInstrumentation.java <<'EOF'
+          package control.webview;
+          import androidx.test.core.app.ActivityScenario;
+          import androidx.test.ext.junit.runners.AndroidJUnit4;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
+          import java.util.concurrent.atomic.AtomicReference;
+          import org.junit.Test;
+          import org.junit.runner.RunWith;
+          import static org.junit.Assert.assertTrue;
+          @RunWith(AndroidJUnit4.class)
+          public final class SmokeInstrumentation {
+            @Test public void coldStartWebView() throws Exception {
+              try (ActivityScenario<Smoke> scenario = ActivityScenario.launch(Smoke.class)) {
+                AtomicReference<CountDownLatch> readiness = new AtomicReference<>();
+                scenario.onActivity(activity -> readiness.set(activity.ready));
+                assertTrue("No focused WebView with a successful JavaScript bridge call",
+                    readiness.get().await(20, TimeUnit.SECONDS));
+              }
+            }
+          }
+          EOF
+          gradle --no-daemon :assembleDebug :assembleDebugAndroidTest
+          cat > "$d/run-instrumentation.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          shopt -s nullglob
+          root="$RUNNER_TEMP/webview-control/build/outputs/apk"
+          apps=("$root"/debug/*.apk)
+          tests=("$root"/androidTest/debug/*.apk)
+          test "${#apps[@]}" -eq 1
+          test "${#tests[@]}" -eq 1
+          adb install "${apps[0]}"
+          adb install "${tests[0]}"
+          adb logcat -c
+          if timeout 75 adb shell am instrument -w -r -e class 'control.webview.SmokeInstrumentation#coldStartWebView' control.webview.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$RUNNER_TEMP/control-instrumentation.log" &&
+             grep -Fxq 'OK (1 test)' "$RUNNER_TEMP/control-instrumentation.log" &&
+             grep -Fxq 'INSTRUMENTATION_CODE: -1' "$RUNNER_TEMP/control-instrumentation.log" &&
+             ! grep -Eq '^INSTRUMENTATION_(FAILED|STATUS_CODE: -[0-9]+)' "$RUNNER_TEMP/control-instrumentation.log" &&
+             adb logcat -d -s SyntheticWebView:I > "$RUNNER_TEMP/control-logcat.txt" &&
+             grep -q 'CONTROL_PASS' "$RUNNER_TEMP/control-logcat.txt"; then
+            echo CONTROL_INSTRUMENTATION_PASS
+          else
+            timeout 8 adb logcat -d -s SyntheticWebView:I AndroidRuntime:E WebViewFactory:I || true
+            exit 1
+          fi
+          EOF
       - name: Enable the hosted emulator
         run: |
           test -c /dev/kvm
@@ -107,13 +169,4 @@ jobs:
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics
-          script: >-
-            bash -euc 'shopt -s nullglob;
-            apks=("$RUNNER_TEMP"/webview-control/build/outputs/apk/debug/*.apk);
-            test "${#apks[@]}" -eq 1;
-            adb install "${apks[0]}";
-            adb logcat -c;
-            timeout 30 adb shell am start -W -n control.webview/.Smoke;
-            for i in $(seq 1 30); do if adb logcat -d -s SyntheticWebView:I | grep -q CONTROL_PASS; then echo CONTROL_PASS; exit 0; fi; sleep 1; done;
-            adb logcat -d -s SyntheticWebView:I AndroidRuntime:E WebViewFactory:I;
-            exit 1'
+          script: bash "$RUNNER_TEMP/webview-control/run-instrumentation.sh"
