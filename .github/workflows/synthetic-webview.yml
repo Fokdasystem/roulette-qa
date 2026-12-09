@@ -1,0 +1,116 @@
+name: Synthetic Android WebView smoke
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/synthetic-webview.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: synthetic-webview
+  cancel-in-progress: true
+jobs:
+  smoke:
+    if: github.repository == 'Fokdasystem/roulette-qa' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          gradle-version: '8.11.1'
+          cache-disabled: true
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;35.0.0'
+      - name: Build a standalone synthetic WebView app
+        shell: bash
+        run: |
+          d="$RUNNER_TEMP/webview-control"
+          mkdir -p "$d/src/main/java/control/webview"
+          cd "$d"
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'WebViewControl'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.10.1' }
+          android {
+            namespace 'control.webview'
+            compileSdk 36
+            defaultConfig {
+              applicationId 'control.webview'
+              minSdk 26
+              targetSdk 36
+              versionCode 1
+              versionName '1'
+            }
+          }
+          EOF
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:allowBackup="false" android:label="WebView control">
+              <activity android:name=".Smoke" android:exported="true"/>
+            </application>
+          </manifest>
+          EOF
+          cat > src/main/java/control/webview/Smoke.java <<'EOF'
+          package control.webview;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.util.Log;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          public final class Smoke extends Activity {
+            private boolean pageReady, passed;
+            private void reportIfReady() {
+              if (pageReady && hasWindowFocus() && !passed) {
+                passed = true;
+                Log.i("SyntheticWebView", "CONTROL_PASS");
+              }
+            }
+            @Override public void onWindowFocusChanged(boolean focused) {
+              super.onWindowFocusChanged(focused);
+              reportIfReady();
+            }
+            @Override public void onCreate(Bundle state) {
+              super.onCreate(state);
+              WebView view = new WebView(this);
+              setContentView(view);
+              view.getSettings().setJavaScriptEnabled(true);
+              view.setWebViewClient(new WebViewClient() {
+                @Override public void onPageFinished(WebView web, String url) {
+                  web.evaluateJavascript("document.getElementById('control').textContent === 'ok'", result -> {
+                    pageReady = "true".equals(result);
+                    reportIfReady();
+                  });
+                }
+              });
+              view.loadDataWithBaseURL(null, "<!doctype html><p id='control'>ok</p>", "text/html", "UTF-8", null);
+            }
+          }
+          EOF
+          gradle --no-daemon assembleDebug
+      - name: Enable the hosted emulator
+        run: |
+          test -c /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Check that the emulator renders a local page with window focus
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics
+          script: |
+            adb install "$RUNNER_TEMP/webview-control/build/outputs/apk/debug/WebViewControl-debug.apk"
+            adb logcat -c
+            timeout 30 adb shell am start -W -n control.webview/.Smoke
+            for i in $(seq 1 30); do adb logcat -d -s SyntheticWebView:I | grep -q CONTROL_PASS && exit 0; sleep 1; done
+            adb logcat -d -s SyntheticWebView:I AndroidRuntime:E WebViewFactory:I
+            exit 1
