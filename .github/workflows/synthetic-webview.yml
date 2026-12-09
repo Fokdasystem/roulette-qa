@@ -107,10 +107,13 @@ jobs:
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics
-          script: |
-            adb install "$RUNNER_TEMP/webview-control/build/outputs/apk/debug/WebViewControl-debug.apk"
-            adb logcat -c
-            timeout 30 adb shell am start -W -n control.webview/.Smoke
-            for i in $(seq 1 30); do adb logcat -d -s SyntheticWebView:I | grep -q CONTROL_PASS && exit 0; sleep 1; done
-            adb logcat -d -s SyntheticWebView:I AndroidRuntime:E WebViewFactory:I
-            exit 1
+          script: >-
+            bash -euc 'shopt -s nullglob;
+            apks=("$RUNNER_TEMP"/webview-control/build/outputs/apk/debug/*.apk);
+            test "${#apks[@]}" -eq 1;
+            adb install "${apks[0]}";
+            adb logcat -c;
+            timeout 30 adb shell am start -W -n control.webview/.Smoke;
+            for i in $(seq 1 30); do if adb logcat -d -s SyntheticWebView:I | grep -q CONTROL_PASS; then echo CONTROL_PASS; exit 0; fi; sleep 1; done;
+            adb logcat -d -s SyntheticWebView:I AndroidRuntime:E WebViewFactory:I;
+            exit 1'
