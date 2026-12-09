@@ -54,6 +54,7 @@ jobs:
           EOF
           cat >> build.gradle <<'EOF'
           dependencies {
+            implementation 'androidx.webkit:webkit:1.12.1'
             androidTestImplementation 'androidx.test:runner:1.6.2'
             androidTestImplementation 'androidx.test.ext:junit:1.2.1'
             androidTestImplementation 'androidx.test:core:1.6.1'
@@ -74,6 +75,9 @@ jobs:
           import android.webkit.JavascriptInterface;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import androidx.webkit.WebViewAssetLoader;
           public final class Smoke extends Activity {
             private boolean pageReady, passed;
             final java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(1);
@@ -97,7 +101,13 @@ jobs:
               setContentView(view);
               view.getSettings().setJavaScriptEnabled(true);
               view.addJavascriptInterface(new ControlBridge(), "ControlBridge");
+              WebViewAssetLoader assets = new WebViewAssetLoader.Builder()
+                  .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                  .build();
               view.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView web, WebResourceRequest req) {
+                  return assets.shouldInterceptRequest(req.getUrl());
+                }
                 @Override public void onPageFinished(WebView web, String url) {
                   web.evaluateJavascript("document.getElementById('control').textContent === 'ok' && ControlBridge.value() === 'synthetic-ok'", result -> {
                     pageReady = "true".equals(result);
@@ -105,10 +115,12 @@ jobs:
                   });
                 }
               });
-              view.loadDataWithBaseURL(null, "<!doctype html><p id='control'>ok</p>", "text/html", "UTF-8", null);
+              view.loadUrl("https://appassets.androidplatform.net/assets/control.html");
             }
           }
           EOF
+          mkdir -p src/main/assets
+          printf '%s\n' "<!doctype html><p id='control'>ok</p>" > src/main/assets/control.html
           mkdir -p src/androidTest/java/control/webview
           cat > src/androidTest/java/control/webview/SmokeInstrumentation.java <<'EOF'
           package control.webview;
